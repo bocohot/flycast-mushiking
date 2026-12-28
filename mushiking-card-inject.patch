@@ -1,0 +1,127 @@
+diff --git a/core/sdl/card_inject.h b/core/sdl/card_inject.h
+new file mode 100644
+index 0000000..b9c6155
+--- /dev/null
++++ b/core/sdl/card_inject.h
+@@ -0,0 +1,101 @@
++#pragma once
++// Mushiking card injection via a watched file (local patch, not upstream).
++//
++// An external card-picker UI writes a barcode code (e.g. GRFCT20K03W02) to
++// a small text file; this polls the file from the main thread and inserts
++// the card through the regular barcode reader path, so key timing, keyboard
++// layout and window focus do not matter.
++//
++// File path: $FLYCAST_CARD_FILE, or ~/.flycast-card.txt by default.
++// File format: first line is the code (surrounding '*' are optional).
++// An optional second line (e.g. a timestamp) makes re-sending the same
++// code register as a change. Content present at startup is ignored.
++
++#include <cstdlib>
++#include <fstream>
++#include <string>
++
++#include "hw/naomi/card_reader.h"
++
++namespace card_inject {
++
++inline std::string cardFilePath()
++{
++	const char *env = std::getenv("FLYCAST_CARD_FILE");
++	if (env != nullptr && env[0] != '\0')
++		return env;
++	const char *home = std::getenv("HOME");
++	if (home == nullptr || home[0] == '\0')
++		return "";
++	return std::string(home) + "/.flycast-card.txt";
++}
++
++inline bool validCode(const std::string& code)
++{
++	if (code.empty() || code.size() > 32)
++		return false;
++	for (char c : code)
++	{
++		if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
++				|| c == '-' || c == '.' || c == '$' || c == '/' || c == '+' || c == '%' || c == ' '))
++			return false;
++	}
++	return true;
++}
++
++// Called every frame from input_sdl_handle() (main thread).
++inline void poll()
++{
++	static u64 lastPollMs = 0;
++	static bool initialized = false;
++	static std::string lastContent;
++
++	u64 now = getTimeMs();
++	if (initialized && now - lastPollMs < 50)
++		return;
++	lastPollMs = now;
++
++	std::string path = cardFilePath();
++	if (path.empty())
++		return;
++	std::ifstream in(path);
++	if (!in)
++	{
++		initialized = true;
++		return;
++	}
++	std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++	if (!initialized)
++	{
++		// Ignore whatever was in the file before Flycast started.
++		initialized = true;
++		lastContent = content;
++		return;
++	}
++	if (content == lastContent)
++		return;
++	lastContent = content;
++
++	// First line is the code; strip whitespace and surrounding '*'.
++	std::string code = content.substr(0, content.find('\n'));
++	size_t begin = code.find_first_not_of(" \t\r*");
++	size_t end = code.find_last_not_of(" \t\r*");
++	if (begin == std::string::npos)
++		return;
++	code = code.substr(begin, end - begin + 1);
++	if (!validCode(code))
++	{
++		INFO_LOG(INPUT, "Card inject: ignoring invalid code '%s'", code.c_str());
++		return;
++	}
++	if (!card_reader::barcodeAvailable())
++	{
++		INFO_LOG(INPUT, "Card inject: barcode reader not available, dropping '%s'", code.c_str());
++		return;
++	}
++	INFO_LOG(INPUT, "Card inject: inserting '%s'", code.c_str());
++	card_reader::barcodeSetCard("*" + code);
++	card_reader::insertCard(0);
++}
++
++} // namespace card_inject
+diff --git a/core/sdl/sdl.cpp b/core/sdl/sdl.cpp
+index 6b099a4..2dea0f4 100644
+--- a/core/sdl/sdl.cpp
++++ b/core/sdl/sdl.cpp
+@@ -20,6 +20,7 @@
+ #include "stdclass.h"
+ #include "imgui.h"
+ #include "hw/naomi/card_reader.h"
++#include "sdl/card_inject.h"
+ #include "hw/naomi/multiboard.h"
+ #if !defined(_WIN32) && !defined(__APPLE__) && !defined(__SWITCH__)
+ #include "linux-dist/icon.h"
+@@ -325,6 +326,7 @@ static std::shared_ptr<SDLMouse> getMouse(u32 mouseId)
+ 
+ void input_sdl_handle()
+ {
++	card_inject::poll();
+ 	SDLGamepad::UpdateRumble();
+ 
+ 	SDL_Event event;
